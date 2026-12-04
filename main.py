@@ -13,10 +13,497 @@ import time
 from logging_site import RealtimeLogger
 import requests
 import importlib
+import base64
+import hashlib
+import html
+import signal
+from urllib.parse import quote
 from runtime_config import (
     DEFAULT_ADDRESSES, build_links, configure_routing, local_public_ips, loopback_target,
     make_inbound, parse_listeners, url_host, validate_bindings, validate_ech, write_subscription,
 )
+
+# ============================================================
+# GUARD: chan trinh duyet / tool la truoc khi vao Xray
+# ============================================================
+MAX_HEAD_BYTES = 8192
+HEAD_TIMEOUT = 5.0
+BACKEND_CONNECT_TIMEOUT = 5.0
+
+# User-Agent của công cụ / scanner / bot phổ biến. So khớp không phân biệt hoa thường.
+# Cố tình KHÔNG đưa "Go-http-client" hay "okhttp" vào mặc định vì một số client
+# hợp lệ (sing-box, app Android) có thể dùng.
+DEFAULT_BLOCKED_UA = (
+    "curl,wget,python-requests,python-urllib,python-httpx,aiohttp,httpx,"
+    "libwww-perl,lwp-,nmap,masscan,zgrab,nikto,sqlmap,gobuster,dirbuster,"
+    "wpscan,nuclei,scrapy,postman,insomnia,apache-httpclient,java/,"
+    "headlesschrome,phantomjs,selenium,puppeteer,playwright,censys,shodan,"
+    "netcraft,bot,spider,crawler"
+)
+
+_HEADER_NAME_RE = re.compile(rb"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
+
+
+def _clean_for_log(value, limit=80, ascii_only=True):
+    """Dữ liệu từ kẻ tấn công có thể chứa HTML/JS. Web UI log chèn text vào
+    innerHTML, nên phải escape + cắt ngắn + bỏ ký tự điều khiển.
+    ascii_only=True (mặc định) dùng cho path/UA do bên ngoài gửi;
+    ascii_only=False chỉ dùng cho câu lý do do chính code này viết (có tiếng Việt)."""
+    if isinstance(value, bytes):
+        value = value.decode("latin-1", errors="replace")
+    if ascii_only:
+        value = "".join(ch if 32 <= ord(ch) < 127 else "?" for ch in str(value))
+    else:
+        value = "".join(ch if ch.isprintable() else "?" for ch in str(value))
+    return html.escape(value[:limit * 2 if not ascii_only else limit])
+
+
+class GuardConfig:
+    def __init__(self, ws_path="/vless", mode="enforce", block_ua=None,
+                 require_cf=False, require_ua=False, action="502"):
+        path = ws_path if ws_path.startswith("/") else "/" + ws_path
+        self.ws_path = path.rstrip("/") or "/"
+        self.mode = mode if mode in ("enforce", "monitor") else "enforce"
+        raw = DEFAULT_BLOCKED_UA if block_ua is None else block_ua
+        self.blocked_ua = [x.strip().lower() for x in raw.split(",") if x.strip()]
+        self.require_cf = require_cf
+        self.require_ua = require_ua
+        # 502  = trả "502 Bad Gateway" rỗng rồi đóng (trình duyệt thấy 502, Cloudflare cũng báo 502)
+        # close = đóng kết nối im lặng (Cloudflare tự báo 502/520)
+        self.action = action if action in ("502", "close") else "502"
+
+    @classmethod
+    def from_env(cls, ws_path):
+        def flag(name, default=False):
+            return os.getenv(name, "true" if default else "false").strip().lower() in ("1", "true", "yes", "on")
+        return cls(
+            ws_path=ws_path,
+            mode=os.getenv("GUARD_MODE", "enforce").strip().lower(),
+            block_ua=os.getenv("GUARD_BLOCK_UA"),  # None -> mặc định; "" -> tắt danh sách
+            require_cf=flag("GUARD_REQUIRE_CF"),
+            require_ua=flag("GUARD_REQUIRE_UA"),
+            action=os.getenv("GUARD_ACTION", "502").strip().lower(),
+        )
+
+
+def parse_head(raw):
+    """Tách request line + headers. Trả về (method, target, headers: dict lower->str, header_lines)
+    hoặc None nếu không hợp lệ."""
+    end = raw.find(b"\r\n\r\n")
+    if end < 0:
+        return None
+    lines = raw[:end].split(b"\r\n")
+    parts = lines[0].split(b" ")
+    if len(parts) != 3 or not parts[2].startswith(b"HTTP/1."):
+        return None
+    method, target = parts[0].decode("latin-1"), parts[1].decode("latin-1")
+    if not method.isalpha() or not target.startswith("/"):
+        return None
+    headers = {}
+    header_lines = []
+    for line in lines[1:]:
+        if b":" not in line:
+            return None
+        name, _, value = line.partition(b":")
+        if not _HEADER_NAME_RE.match(name):
+            return None
+        key = name.decode("latin-1").lower()
+        val = value.strip().decode("latin-1")
+        # Header lặp lại (vd. 2 Upgrade) -> gộp, để việc so khớp không bị lách.
+        headers[key] = f"{headers[key]}, {val}" if key in headers else val
+        header_lines.append((key, line))
+    return method, target, headers, header_lines
+
+
+def looks_like_browser_navigation(h):
+    """Người gõ/mở link trong trình duyệt. Client Xray/V2Ray không gửi các dấu hiệu này.
+    Cố tình so theo GIÁ TRỊ (navigate/document) thay vì chỉ cần có header Sec-Fetch-*,
+    vì bản Xray mới có thể tự thêm Sec-Fetch-Mode: websocket/cors cho giống trình duyệt."""
+    if h.get("sec-fetch-mode", "").lower() == "navigate":
+        return "sec-fetch-mode=navigate"
+    if h.get("sec-fetch-dest", "").lower() in ("document", "iframe", "frame", "embed", "object"):
+        return "sec-fetch-dest=document"
+    if "sec-fetch-user" in h:
+        return "sec-fetch-user"
+    if "upgrade-insecure-requests" in h:
+        return "upgrade-insecure-requests"
+    if "text/html" in h.get("accept", "").lower():
+        return "accept=text/html"
+    return None
+
+
+def valid_ws_handshake(h):
+    if "websocket" not in h.get("upgrade", "").lower():
+        return "thiếu Upgrade: websocket"
+    if "upgrade" not in h.get("connection", "").lower():
+        return "thiếu Connection: Upgrade"
+    if h.get("sec-websocket-version", "").strip() != "13":
+        return "Sec-WebSocket-Version != 13"
+    try:
+        key = base64.b64decode(h.get("sec-websocket-key", "").strip(), validate=True)
+    except Exception:
+        return "Sec-WebSocket-Key không phải base64"
+    if len(key) != 16:
+        return "Sec-WebSocket-Key sai độ dài"
+    return None
+
+
+def evaluate(cfg, method, target, h):
+    """Trả về (verdict, lý_do). verdict: 'ws' | 'http' | None (chặn)."""
+    path = target.split("?", 1)[0]
+    is_upgrade = "websocket" in h.get("upgrade", "").lower()
+
+    if is_upgrade:
+        if path != cfg.ws_path:
+            return None, "sai path (ws)"
+    elif not (path == cfg.ws_path or path.startswith(cfg.ws_path + "/")):
+        return None, "sai path"
+
+    reason = looks_like_browser_navigation(h)
+    if reason:
+        return None, f"trình duyệt ({reason})"
+
+    ua = h.get("user-agent", "")
+    if cfg.require_ua and not ua:
+        return None, "thiếu User-Agent"
+    ua_low = ua.lower()
+    for bad in cfg.blocked_ua:
+        if bad in ua_low:
+            return None, f"tool lạ (UA khớp '{bad}')"
+
+    if cfg.require_cf and "cf-ray" not in h and "cf-connecting-ip" not in h:
+        return None, "không đi qua Cloudflare"
+
+    if is_upgrade:
+        if method != "GET":
+            return None, "ws phải là GET"
+        problem = valid_ws_handshake(h)
+        if problem:
+            return None, f"handshake ws sai ({problem})"
+        return "ws", None
+
+    if method not in ("GET", "POST", "PUT"):
+        return None, f"method {method[:8]} không dùng cho xHTTP"
+    return "http", None
+
+
+def force_connection_close(raw_head, header_lines):
+    """Viết lại head: bỏ mọi Connection/Keep-Alive/Proxy-Connection, thêm 'Connection: close'."""
+    end = raw_head.find(b"\r\n\r\n")
+    first_line, *_ = raw_head[:end].split(b"\r\n")
+    kept = [line for key, line in header_lines if key not in ("connection", "keep-alive", "proxy-connection")]
+    return b"\r\n".join([first_line] + kept + [b"Connection: close"]) + b"\r\n\r\n" + raw_head[end + 4:]
+
+
+def _close(sock):
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+    try:
+        sock.close()
+    except OSError:
+        pass
+
+
+def _pipe(src, dst):
+    try:
+        while True:
+            chunk = src.recv(65536)
+            if not chunk:
+                break
+            dst.sendall(chunk)
+    except OSError:
+        pass
+    finally:
+        try:
+            dst.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+
+class Gateway:
+    """Lắng nghe trên (listen_ip, listen_port); route tới backend theo loại request.
+    backends: {"ws": port, "http": port} (chỉ cần key của transport đang bật)."""
+
+    def __init__(self, listen_ip, listen_port, backends, cfg, log=print):
+        self.listen_ip, self.listen_port = listen_ip, listen_port
+        self.backends, self.cfg, self.log = backends, cfg, log
+        self.server = None
+        self.blocked = 0
+        self._last_log = {}
+        self._lock = threading.Lock()
+
+    def _note_block(self, addr, reason, target, ua):
+        with self._lock:
+            self.blocked += 1
+            # Chống spam log: cùng một lý do chỉ ghi tối đa 1 lần / 5 giây.
+            now = time.monotonic()
+            if now - self._last_log.get(reason, 0) < 5:
+                return
+            self._last_log[reason] = now
+            if len(self._last_log) > 200:
+                self._last_log.clear()
+        tag = "MONITOR (cho qua)" if self.cfg.mode == "monitor" else "BLOCK"
+        # Không ghi path thật ra log (có thể là path bí mật); chỉ ghi path do kẻ lạ gửi.
+        if target.split("?", 1)[0] == self.cfg.ws_path or target.startswith(self.cfg.ws_path + "/"):
+            target = "[ws_path]"
+        self.log(f"{tag}: {_clean_for_log(reason, 120, ascii_only=False)} | path={_clean_for_log(target)} | ua={_clean_for_log(ua)} | tổng chặn={self.blocked}")
+
+    def _reject(self, conn):
+        """Request đã đọc được như HTTP nhưng không phải client thật -> 502 (hoặc đóng im lặng)."""
+        if self.cfg.action == "502":
+            try:
+                conn.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            except OSError:
+                pass
+        _close(conn)
+
+    def _read_head(self, conn):
+        conn.settimeout(HEAD_TIMEOUT)
+        buf = b""
+        deadline = time.monotonic() + HEAD_TIMEOUT
+        try:
+            while b"\r\n\r\n" not in buf:
+                if len(buf) >= MAX_HEAD_BYTES or time.monotonic() > deadline:
+                    return None
+                chunk = conn.recv(4096)
+                if not chunk:
+                    return None
+                buf += chunk
+                conn.settimeout(max(0.1, deadline - time.monotonic()))
+        except OSError:
+            return None
+        finally:
+            try:
+                conn.settimeout(None)
+            except OSError:
+                pass
+        return buf
+
+    def _handle(self, conn, addr):
+        buf = self._read_head(conn)
+        if buf is None:
+            _close(conn)  # không gửi gì / gửi rác / quá chậm -> im lặng đóng
+            return
+        end = buf.find(b"\r\n\r\n") + 4
+        parsed = parse_head(buf[:end])
+        if parsed is None:
+            self._note_block(addr, "không phải HTTP hợp lệ", "-", "-")
+            if self.cfg.mode == "enforce":
+                _close(conn)
+                return
+            verdict = "ws" if b"upgrade: websocket" in buf.lower() else "http"
+            parsed = (None, "-", {}, [])
+        else:
+            method, target, headers, header_lines = parsed
+            verdict, reason = evaluate(self.cfg, method, target, headers)
+            if verdict is None:
+                self._note_block(addr, reason, target, headers.get("user-agent", ""))
+                if self.cfg.mode == "enforce":
+                    self._reject(conn)
+                    return
+                verdict = "ws" if "websocket" in headers.get("upgrade", "").lower() else "http"
+
+        _, _, _, header_lines = parsed
+        port = self.backends.get(verdict)
+        if port is None:
+            # Ví dụ: chỉ bật websocket nhưng client gọi kiểu xHTTP.
+            self._note_block(addr, f"transport '{verdict}' không được bật", parsed[1], "")
+            self._reject(conn)
+            return
+        try:
+            backend = socket.create_connection(("127.0.0.1", port), timeout=BACKEND_CONNECT_TIMEOUT)
+            backend.settimeout(None)
+        except OSError:
+            _close(conn)
+            return
+
+        head = buf[:end]
+        if verdict == "http" and header_lines:
+            head = force_connection_close(head, header_lines)
+        try:
+            backend.sendall(head + buf[end:])
+        except OSError:
+            _close(conn)
+            _close(backend)
+            return
+        threading.Thread(target=_pipe, args=(conn, backend), daemon=True).start()
+        threading.Thread(target=_pipe, args=(backend, conn), daemon=True).start()
+
+    def start(self):
+        is_v6 = ":" in self.listen_ip
+        server = socket.socket(socket.AF_INET6 if is_v6 else socket.AF_INET, socket.SOCK_STREAM)
+        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if is_v6:
+            server.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        server.bind((self.listen_ip if self.listen_ip != "0.0.0.0" else "", self.listen_port))
+        server.listen(256)
+        self.server = server
+
+        def accept_loop():
+            while True:
+                try:
+                    conn, addr = server.accept()
+                except OSError:
+                    break
+                threading.Thread(target=self._handle, args=(conn, addr), daemon=True).start()
+
+        threading.Thread(target=accept_loop, daemon=True).start()
+        return self
+
+    def stop(self):
+        if self.server:
+            _close(self.server)
+            self.server = None
+
+    close = stop  # main() gọi .close() khi tắt, giống socket thường
+
+
+# ============================================================
+# FIREBASE: day tung link VLESS len Realtime Database (khong them link trung)
+# ============================================================
+SCOPES = [
+    "https://www.googleapis.com/auth/firebase.database",
+    "https://www.googleapis.com/auth/userinfo.email",
+]
+REQUEST_TIMEOUT = 10
+MAX_ATTEMPTS = 3
+
+ADDED, DUPLICATE, FAILED = "added", "duplicate", "failed"
+
+
+class FirebaseLinkStore:
+    def __init__(self, db_url, path="vless", service_account=None, auth=None, log=print):
+        self.base = db_url.strip().rstrip("/")
+        self.path = re.sub(r"\.json$", "", path.strip().strip("/"), flags=re.I) or "vless"
+        self.service_account = (service_account or "").strip() or None
+        self.static_auth = (auth or "").strip() or None
+        self.log = log
+        self._creds = None
+        self._creds_lock = threading.Lock()
+
+    @classmethod
+    def from_env(cls, log=print):
+        url = os.getenv("FIREBASE_DB_URL", "").strip()
+        if not url:
+            return None
+        if not url.startswith("https://"):
+            log("[FIREBASE] FIREBASE_DB_URL phải bắt đầu bằng https:// - bỏ qua Firebase.")
+            return None
+        return cls(
+            url,
+            path=os.getenv("FIREBASE_PATH", "vless"),
+            service_account=os.getenv("FIREBASE_SERVICE_ACCOUNT"),
+            auth=os.getenv("FIREBASE_AUTH"),
+            log=log,
+        )
+
+    # ---------- xác thực ----------
+    def _auth_params(self):
+        if self.service_account:
+            try:
+                with self._creds_lock:
+                    if self._creds is None:
+                        from google.oauth2 import service_account as sa
+                        self._creds = sa.Credentials.from_service_account_file(self.service_account, scopes=SCOPES)
+                    if not self._creds.valid:
+                        from google.auth.transport.requests import Request
+                        self._creds.refresh(Request())
+                    return {"access_token": self._creds.token}
+            except ImportError:
+                self.log("[FIREBASE] Thiếu thư viện: pip install google-auth (cần cho FIREBASE_SERVICE_ACCOUNT).")
+                raise
+        if self.static_auth:
+            return {"auth": self.static_auth}
+        return {}
+
+    # ---------- ghi 1 link ----------
+    @staticmethod
+    def key_for(link):
+        return hashlib.sha256(link.strip().encode("utf-8")).hexdigest()
+
+    def _url(self, key):
+        return f"{self.base}/{quote(self.path, safe='/')}/{key}.json"
+
+    def add_link(self, link):
+        """Trả về ADDED / DUPLICATE / FAILED."""
+        link = link.strip()
+        if not link.startswith("vless://"):
+            return FAILED
+        key = self.key_for(link)
+        body = {"link": link, "created_at": int(time.time() * 1000)}
+        last_error = None
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            try:
+                resp = requests.put(
+                    self._url(key),
+                    params=self._auth_params(),
+                    json=body,
+                    headers={"if-match": "null_etag"},
+                    timeout=REQUEST_TIMEOUT,
+                )
+                if resp.status_code == 200:
+                    return ADDED
+                if resp.status_code == 412:  # node đã tồn tại
+                    return DUPLICATE
+                if resp.status_code in (401, 403):
+                    self.log(f"[FIREBASE] Bị từ chối ({resp.status_code}). Kiểm tra credential / Security Rules.")
+                    return FAILED  # thử lại cũng vô ích
+                last_error = f"HTTP {resp.status_code}"
+            except ImportError:
+                return FAILED
+            except Exception as error:  # mạng, timeout, file service account hỏng...
+                last_error = type(error).__name__
+            time.sleep(2 * attempt)
+        self.log(f"[FIREBASE] Không gửi được link sau {MAX_ATTEMPTS} lần ({last_error}).")
+        return FAILED
+
+    def add_links(self, links):
+        """Gửi lần lượt từng link. Trả về dict thống kê."""
+        stats = {ADDED: 0, DUPLICATE: 0, FAILED: 0}
+        seen = set()
+        for link in links:
+            link = link.strip()
+            if not link or link in seen:  # trùng ngay trong cùng một lượt
+                continue
+            seen.add(link)
+            stats[self.add_link(link)] += 1
+        return stats
+
+
+def publish_links_async(store, links, log=print):
+    """Chạy nền để không chặn luồng chính; mọi lỗi chỉ được log."""
+    if store is None or not links:
+        return None
+
+    def task():
+        try:
+            stats = store.add_links(links)
+            log(f"[FIREBASE] Xong: thêm mới {stats[ADDED]}, đã có sẵn {stats[DUPLICATE]}, lỗi {stats[FAILED]}.")
+        except Exception as error:
+            log(f"[FIREBASE] Lỗi không mong đợi: {type(error).__name__}")
+
+    thread = threading.Thread(target=task, daemon=True)
+    thread.start()
+    return thread
+
+
+# ============================================================
+# Tên link: thêm cổng vào cuối ("... FreeTiktok WS" -> "... FreeTiktok WS 443")
+# ============================================================
+_LINK_PORT_RE = re.compile(r"^(vless://[^@]+@(?:\[[^\]]+\]|[^:/?#]+)):(\d+)(\?[^#]*)#(.*)$")
+
+
+def add_port_to_link_name(link):
+    match = _LINK_PORT_RE.match(link)
+    if not match:
+        return link
+    head, port, query, name = match.groups()
+    suffix = quote(" " + port, safe="")
+    if name.endswith(suffix):
+        return link
+    return f"{head}:{port}{query}#{name}{suffix}"
 
 xray_downloader = importlib.import_module("download-xray")
 cloudflared_downloader = importlib.import_module("download-cloudflared")
@@ -48,6 +535,13 @@ def main():
         "LOGGER_HOST": "127.0.0.1",
         "DEBUG_MODE": "false",
         "FRP_INFO_FORMAT": "plain",
+        "GUARD_ENABLED": "true",
+        "GUARD_MODE": "enforce",
+        "GUARD_ACTION": "502",
+        "FIREBASE_DB_URL": "",
+        "FIREBASE_PATH": "vless",
+        "FIREBASE_SERVICE_ACCOUNT": "",
+        "FIREBASE_AUTH": "",
     }
     START_TIME = int(time.time())
 
@@ -114,6 +608,21 @@ def main():
     if LOGGER_HOST not in ("127.0.0.1", "::1", "localhost") and not PASSWORD:
         raise ValueError("A non-local LOGGER_HOST requires PASSWORD; use an SSH tunnel for remote access")
     DEBUG_MODE = os.getenv("DEBUG_MODE", "false").lower() == "true"
+    GUARD_ENABLED = get_os_env("GUARD_ENABLED").strip().lower() not in ("0", "false", "no", "off")
+
+    # logger_push được định nghĩa muộn hơn; trước đó chỉ in ra console.
+    def guard_log(message):
+        try:
+            logger_push(message, "GUARD")
+        except NameError:
+            print(f"[GUARD] {message}")
+
+    def firebase_log(message):
+        print(message)
+        try:
+            logger_push(message, "FIREBASE")
+        except NameError:
+            pass
     RUN_MODE = get_os_env("RUN_MODE").strip().lower()
     COUNTRY_CODE = get_os_env("COUNTRY_CODE").strip().upper()
     PORT_MODE = get_os_env("PORT_MODE").strip().lower()
@@ -138,6 +647,17 @@ def main():
         if not WS_HOST.strip() or WS_HOST.strip() == "trycloudflare.com":
             print("[ERROR] RUN_MODE=direct requires WS_HOST to be your Cloudflare-proxied domain.")
             return
+
+    guard_config = GuardConfig.from_env(WS_PATH)
+    firebase_store = FirebaseLinkStore.from_env(log=firebase_log)
+    if firebase_store:
+        print(f"[*] Firebase sync enabled (path: {firebase_store.path}).")
+    if GUARD_ENABLED:
+        print(f"[*] Guard enabled (mode: {guard_config.mode}, action: {guard_config.action}): browsers and unknown tools get {'a 502' if guard_config.action == '502' else 'a closed connection'}.")
+    else:
+        print("[!] Guard DISABLED (GUARD_ENABLED=false): any client can reach Xray directly.")
+    if GUARD_ENABLED and tls_listeners:
+        print("[i] Guard does not cover TLS_PORT listeners (Xray terminates TLS itself).")
 
     # Transport can be WebSocket, xHTTP, or both (comma-separated).
     requested_transports = [item.strip().lower() for item in get_os_env("TRANSPORT").split(",") if item.strip()]
@@ -275,8 +795,10 @@ def main():
     # the public endpoint. WebSocket Upgrade goes to WS; plain HTTP goes xHTTP.
     WS_INTERNAL_OFFSET, XHTTP_INTERNAL_OFFSET = 20000, 30000
     def internal_port_for(base_port, transport):
-        candidate = base_port + (WS_INTERNAL_OFFSET if transport == "websocket" else XHTTP_INTERNAL_OFFSET)
-        if candidate > 65535: raise ValueError(f"Cannot allocate internal {transport} port for {base_port}")
+        offset = WS_INTERNAL_OFFSET if transport == "websocket" else XHTTP_INTERNAL_OFFSET
+        candidate = base_port + offset
+        if candidate > 65535: candidate = base_port - offset
+        if not 1024 <= candidate <= 65535: raise ValueError(f"Cannot allocate internal {transport} port for {base_port}")
         return candidate
     def peek_is_websocket(conn, timeout=3.0):
         conn.settimeout(timeout)
@@ -321,13 +843,14 @@ def main():
             bindings.append((ip, port))
             inbounds.append(make_inbound(ip, port, transport, UUID, WS_PATH, XHTTP_MODE, cert))
         for ip, port in inbound_ports:
-            if DUAL_TRANSPORT:
+            if DUAL_TRANSPORT or GUARD_ENABLED:
                 # IPv4 and IPv6 listeners on the same port can share loopback backends.
+                # Guard bật: Xray chỉ nghe loopback, cổng công khai do Gateway giữ.
                 if port not in backends:
-                    ws_port = internal_port_for(port, "websocket")
-                    xhttp_port = internal_port_for(port, "xhttp")
-                    add_inbound("127.0.0.1", ws_port, "websocket")
-                    add_inbound("127.0.0.1", xhttp_port, "xhttp")
+                    ws_port = internal_port_for(port, "websocket") if "websocket" in TRANSPORTS else None
+                    xhttp_port = internal_port_for(port, "xhttp") if "xhttp" in TRANSPORTS else None
+                    if ws_port: add_inbound("127.0.0.1", ws_port, "websocket")
+                    if xhttp_port: add_inbound("127.0.0.1", xhttp_port, "xhttp")
                     backends[port] = (ws_port, xhttp_port)
                 ws_port, xhttp_port = backends[port]
                 demux_servers.append((ip, port, ws_port, xhttp_port))
@@ -347,12 +870,18 @@ def main():
     print("[*] Launching XRAY with configured transport inbounds...")
     xp = subprocess.Popen([XRAY_BIN, "run", "-c", "config.json"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
     demux_listeners = []
-    if DUAL_TRANSPORT:
+    if demux_intents:
         time.sleep(1)
         for ip, port, ws_port, xhttp_port in demux_intents:
-            try: demux_listeners.append(start_demux_server(ip, port, ws_port, xhttp_port))
+            try:
+                if GUARD_ENABLED:
+                    gateway_backends = {key: value for key, value in (("ws", ws_port), ("http", xhttp_port)) if value}
+                    demux_listeners.append(Gateway(ip, port, gateway_backends, guard_config, log=guard_log).start())
+                    print(f"[*] Guard gateway: {ip}:{port} -> {gateway_backends}")
+                else:
+                    demux_listeners.append(start_demux_server(ip, port, ws_port, xhttp_port))
             except OSError as error:
-                print(f"[ERROR] Failed to bind dual transport demux on {ip}:{port}: {error}"); xp.terminate(); return
+                print(f"[ERROR] Failed to bind listener on {ip}:{port}: {error}"); xp.terminate(); return
 
     def wait_for_xray_listener(timeout=10):
         deadline = time.monotonic() + timeout
@@ -485,11 +1014,13 @@ def main():
         tunnel_host_info = WS_HOST if WS_HOST and WS_HOST != "trycloudflare.com" else tunnel_host
         payloads = build_links(uuid_str, fake_sni, TRANSPORTS, tunnel_host_info, ws_path,
                                PORT_MODE, XHTTP_MODE, DNSECH, COUNTRY_CODE, RUN_MODE)
+        payloads = [add_port_to_link_name(item) for item in payloads]
 
         print("\n" + "=" * 70)
         print(" DIRECT MODE (Cloudflare proxied DNS -> configured origin)" if RUN_MODE == "direct" else " CONNECTED TO CLOUDFLARE TUNNEL")
         print("=" * 70 + "\n")
         write_subscription(payloads, OUTPUT_FORMAT)
+        publish_links_async(firebase_store, payloads, log=firebase_log)
         print(" VLESS LINKS (server continues running)")
         print("-" * 70)
         for payload in payloads:
@@ -553,5 +1084,15 @@ def main():
             try: clp.terminate()
             except: pass
 
+def _graceful_exit(signum, frame):
+    # Biến SIGTERM thành KeyboardInterrupt để main() chạy khối finally:
+    # đóng gateway và dừng xray/cloudflared thay vì để chúng mồ côi.
+    raise KeyboardInterrupt
+
+
 if __name__ == "__main__":
+    try:
+        signal.signal(signal.SIGTERM, _graceful_exit)
+    except (ValueError, OSError):
+        pass
     main()
